@@ -1,0 +1,21 @@
+[package]
+name = "qrpaste"
+version = "0.1.0"
+edition = "2021"
+description = "Move a secret from your phone to this machine over the LAN: QR -> HTTP -> end-to-end encrypted."
+license = "MIT"
+
+[dependencies]
+aes-gcm = "0.10"
+base64 = "0.22"
+hkdf = "0.12"
+qrcode = { version = "0.14", default-features = false }
+rand_core = { version = "0.6", features = ["getrandom"] }
+sha2 = "0.10"
+x25519-dalek = { version = "2.0", features = ["static_secrets"] }
+zeroize = "1"
+
+[profile.release]
+strip = true
+lto = true
+codegen-units = 1

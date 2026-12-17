@@ -1,0 +1,166 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="robots" content="noindex">
+<title>qrpaste</title>
+<style>
+  :root { color-scheme: dark; }
+  * { box-sizing: border-box; }
+  body { margin:0; padding:24px; font:16px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif; background:#0f1115; color:#e8e8ea; min-height:100vh; display:flex; flex-direction:column; }
+  h1 { font-size:22px; margin:0 0 4px; }
+  .sub { color:#9aa0a6; font-size:13px; margin:0 0 16px; }
+  .fp { font-family:ui-monospace,SFMono-Regular,Menlo,monospace; background:#1a1d24; border:1px solid #2a2e37; border-radius:8px; padding:8px 12px; font-size:15px; letter-spacing:1px; margin-bottom:16px; word-break:break-all; }
+  textarea { flex:1; width:100%; min-height:38vh; background:#1a1d24; color:#e8e8ea; border:1px solid #2a2e37; border-radius:10px; padding:14px; font:15px ui-monospace,SFMono-Regular,Menlo,monospace; resize:vertical; }
+  textarea:focus { outline:none; border-color:#3d8bfd; }
+  .row { display:flex; gap:10px; margin-top:14px; }
+  button { flex:1; padding:14px; font-size:17px; font-weight:600; border:0; border-radius:10px; background:#2f6fed; color:#fff; }
+  button.sec { flex:0 0 auto; background:#1a1d24; color:#9aa0a6; border:1px solid #2a2e37; padding:14px 18px; font-weight:400; }
+  button:disabled { opacity:.5; }
+  #status { margin-top:12px; font-size:14px; min-height:20px; white-space:pre-wrap; }
+  .ok { color:#4cc38a; } .err { color:#f0704a; }
+  #done { display:none; text-align:center; margin:auto; }
+  #done h1 { font-size:28px; }
+</style>
+</head>
+<body>
+<div id="form">
+  <h1>qrpaste</h1>
+  <p class="sub">Your secret is encrypted <b>in this browser</b> (X25519&nbsp;+&nbsp;AES-256-GCM) with a throwaway key. Only the machine that showed you the QR code can decrypt it.</p>
+  <div class="fp" title="Compare with the terminal">🔑 <span id="fp">…</span></div>
+  <textarea id="secret" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="Paste the secret here…"></textarea>
+  <div class="row">
+    <button class="sec" id="paste">Paste</button>
+    <button id="send">Encrypt &amp; send</button>
+  </div>
+  <div id="status"></div>
+</div>
+<div id="done"><h1>✅ Sent</h1><p>The machine has it. You can close this page.</p></div>
+<script>
+"use strict";
+/* ---------- core (no DOM; testable headlessly) ---------- */
+
+function b64uDecode(s) {
+  const bin = atob(s.replace(/-/g, "+").replace(/_/g, "/"));
+  const out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+  return out;
+}
+
+async function sha256Hex(bytes) {
+  const d = new Uint8Array(await globalThis.crypto.subtle.digest("SHA-256", bytes));
+  return Array.from(d, b => b.toString(16).padStart(2, "0")).join("");
+}
+
+function assertSubtle() {
+  const c = globalThis.crypto;
+  if (!c || !c.subtle || !c.subtle.generateKey || !c.subtle.deriveBits)
+    throw new Error("WebCrypto unavailable — open this page in a modern browser over http:// (not file://).");
+}
+
+/* Build one v1 payload (see README "Wire protocol"):
+   0x01 || eph_pub[32] || iv[12] || AES-256-GCM(plaintext)                    */
+async function encryptPayload(plaintext, serverPub) {
+  assertSubtle();
+  if (!(serverPub instanceof Uint8Array) || serverPub.length !== 32)
+    throw new Error("bad server key length");
+  const enc = new TextEncoder();
+  const subtle = globalThis.crypto.subtle;
+
+  let serverKey, eph;
+  try {
+    serverKey = await subtle.importKey("raw", serverPub, "X25519", true, []);
+    eph = await subtle.generateKey({ name: "X25519" }, true, ["deriveKey", "deriveBits"]);
+  } catch (e) {
+    throw new Error("This browser's WebCrypto lacks X25519 — please use a browser from 2024 or later.");
+  }
+
+  const shared = new Uint8Array(await subtle.deriveBits(
+    { name: "X25519", publicKey: serverKey }, eph.privateKey, 256));
+
+  const hk = await subtle.importKey("raw", shared, "HKDF", false, ["deriveBits"]);
+  const aesRaw = new Uint8Array(await subtle.deriveBits(
+    { name: "HKDF", hash: "SHA-256", salt: new Uint8Array(0),
+      info: enc.encode("qrpaste-v1") }, hk, 256));
+  shared.fill(0); // scrub the raw secret
+
+  const aesKey = await subtle.importKey("raw", aesRaw, "AES-GCM", false, ["encrypt"]);
+  const iv = globalThis.crypto.getRandomValues(new Uint8Array(12));
+  const ct = new Uint8Array(await subtle.encrypt(
+    { name: "AES-GCM", iv }, aesKey, enc.encode(plaintext)));
+  const ephPub = new Uint8Array(await subtle.exportKey("raw", eph.publicKey));
+
+  const out = new Uint8Array(1 + 32 + 12 + ct.length);
+  out[0] = 1;
+  out.set(ephPub, 1);
+  out.set(iv, 33);
+  out.set(ct, 45);
+  return out;
+}
+
+/* ---------- DOM wiring ---------- */
+if (typeof document !== "undefined" && document.getElementById) {
+  const $ = id => document.getElementById(id);
+  const setErr = e => {
+    const s = $("status");
+    s.textContent = "⚠️ " + (e && e.message ? e.message : e);
+    s.className = "err";
+  };
+
+  let serverPub = null;
+  (async () => {
+    try {
+      assertSubtle();
+      const m = location.hash.match(/k=([A-Za-z0-9_-]+)/);
+      if (!m) throw new Error("Missing key in URL — scan the QR code again.");
+      serverPub = b64uDecode(m[1]);
+      if (serverPub.length !== 32) throw new Error("Malformed key in URL.");
+      const hex = await sha256Hex(serverPub);
+      $("fp").textContent = hex.slice(0, 16).replace(/(..)/g, "$1 ").trim();
+    } catch (e) {
+      setErr(e);
+      $("send").disabled = true;
+    }
+  })();
+
+  async function send() {
+    const s = $("status");
+    const text = $("secret").value;
+    if (!text.trim()) {
+      s.textContent = "Nothing to send — paste a secret first.";
+      s.className = "err";
+      return;
+    }
+    $("send").disabled = true;
+    s.textContent = "Encrypting…";
+    s.className = "";
+    try {
+      const payload = await encryptPayload(text, serverPub);
+      const r = await fetch("submit", { method: "POST", body: payload });
+      if (!r.ok) throw new Error("Server replied " + r.status + ": " + (await r.text()));
+      $("form").style.display = "none";
+      $("done").style.display = "block";
+    } catch (e) {
+      setErr(e);
+      $("send").disabled = false;
+    }
+  }
+
+  $("send").addEventListener("click", send);
+  $("secret").addEventListener("keydown", e => {
+    if ((e.ctrlKey || e.metaKey) && e.key === "Enter") send();
+  });
+  $("paste").addEventListener("click", async () => {
+    try {
+      $("secret").value = await navigator.clipboard.readText();
+    } catch (e) {
+      const s = $("status");
+      s.textContent = "Clipboard blocked — long-press the box and paste manually.";
+      s.className = "err";
+    }
+  });
+}
+</script>
+</body>
+</html>
