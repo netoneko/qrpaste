@@ -27,8 +27,38 @@ use zeroize::Zeroize;
 
 /// HKDF info string; part of the protocol, keep in sync with the client page.
 const INFO: &[u8] = b"qrpaste-v1";
-/// The phone-facing page. Fully self-contained: no CDN, no fonts, no images.
+/// The phone-facing page. Self-contained except for the pure-JS crypto
+/// fallback modules below, which it pulls from /vendor/ when the browser has
+/// no usable WebCrypto (non-secure context, e.g. iOS Safari over http://).
 const PAGE: &str = include_str!("../static/index.html");
+/// Pure-JS crypto fallback (@noble/* v1.8.1/1.5.0/0.5.3, MIT license —
+/// https://github.com/paulmillr/noble), bundled as standalone ES modules and
+/// served at /vendor/<file> so the fallback needs no internet access.
+/// Keep the filenames in sync with `loadNobleProvider()` in static/index.html.
+const VENDOR: &[(&str, &str)] = &[
+    (
+        "noble-curves-ed25519.mjs",
+        include_str!("../static/vendor/noble-curves-ed25519.mjs"),
+    ),
+    (
+        "noble-hashes-sha256.mjs",
+        include_str!("../static/vendor/noble-hashes-sha256.mjs"),
+    ),
+    (
+        "noble-hashes-hkdf.mjs",
+        include_str!("../static/vendor/noble-hashes-hkdf.mjs"),
+    ),
+    (
+        "noble-hashes-utils.mjs",
+        include_str!("../static/vendor/noble-hashes-utils.mjs"),
+    ),
+    (
+        "noble-ciphers-aes.mjs",
+        include_str!("../static/vendor/noble-ciphers-aes.mjs"),
+    ),
+];
+/// Content type for the vendored ES modules.
+const VENDOR_MIME: &str = "text/javascript; charset=utf-8";
 const DEFAULT_MAX: usize = 64 * 1024;
 const DEFAULT_TIMEOUT: u64 = 300;
 
@@ -267,6 +297,19 @@ fn handle_conn(mut stream: TcpStream, shared: Arc<Shared>) {
         ("GET", "/favicon.ico") => {
             let _ = respond(&mut stream, "404 Not Found", "text/plain", b"");
         }
+        ("GET", p) if p.starts_with("/vendor/") => {
+            // Exact-name whitelist: no filesystem access, no path traversal.
+            let name = &p["/vendor/".len()..];
+            let hit = VENDOR.iter().find(|(known, _)| *known == name);
+            match hit {
+                Some((_, body)) => {
+                    let _ = respond(&mut stream, "200 OK", VENDOR_MIME, body.as_bytes());
+                }
+                None => {
+                    let _ = respond(&mut stream, "404 Not Found", "text/plain", b"not found");
+                }
+            }
+        }
         ("POST", "/submit") => {
             if chunked {
                 let _ = respond(&mut stream, "400 Bad Request", "text/plain", b"chunked encoding not supported");
@@ -465,5 +508,32 @@ mod tests {
         let fp = fingerprint(b"whatever");
         assert_eq!(fp.len(), 8 * 3 - 1); // 8 hex pairs, space-separated
         assert!(fp.chars().all(|c| c.is_ascii_hexdigit() || c == ' '));
+    }
+
+    #[test]
+    fn vendor_route_table() {
+        // Filenames are served verbatim in a URL path; they must be plain,
+        // unique, and actually resolve to the vendored module contents.
+        let mut names = std::collections::HashSet::new();
+        for (name, body) in VENDOR {
+            assert!(name.ends_with(".mjs"), "{name}: extension");
+            let stem = name.strip_suffix(".mjs").unwrap();
+            assert!(
+                stem.chars().all(|c| c.is_ascii_alphanumeric() || c == '-'),
+                "{name}: plain filename only"
+            );
+            assert!(names.insert(*name), "{name}: duplicate");
+            assert!(body.contains("export"), "{name}: looks like a module");
+        }
+        // The page's fallback loader fetches exactly these five names.
+        for expected in [
+            "noble-curves-ed25519.mjs",
+            "noble-hashes-sha256.mjs",
+            "noble-hashes-hkdf.mjs",
+            "noble-hashes-utils.mjs",
+            "noble-ciphers-aes.mjs",
+        ] {
+            assert!(names.contains(expected), "missing {expected}");
+        }
     }
 }

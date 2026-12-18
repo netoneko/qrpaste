@@ -11,7 +11,8 @@
   body { margin:0; padding:24px; font:16px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif; background:#0f1115; color:#e8e8ea; min-height:100vh; display:flex; flex-direction:column; }
   h1 { font-size:22px; margin:0 0 4px; }
   .sub { color:#9aa0a6; font-size:13px; margin:0 0 16px; }
-  .fp { font-family:ui-monospace,SFMono-Regular,Menlo,monospace; background:#1a1d24; border:1px solid #2a2e37; border-radius:8px; padding:8px 12px; font-size:15px; letter-spacing:1px; margin-bottom:16px; word-break:break-all; }
+  .fp { font-family:ui-monospace,SFMono-Regular,Menlo,monospace; background:#1a1d24; border:1px solid #2a2e37; border-radius:8px; padding:8px 12px; font-size:15px; letter-spacing:1px; margin-bottom:4px; word-break:break-all; }
+  .mini { color:#6b7280; font-size:12px; margin:0 0 16px; }
   textarea { flex:1; width:100%; min-height:38vh; background:#1a1d24; color:#e8e8ea; border:1px solid #2a2e37; border-radius:10px; padding:14px; font:15px ui-monospace,SFMono-Regular,Menlo,monospace; resize:vertical; }
   textarea:focus { outline:none; border-color:#3d8bfd; }
   .row { display:flex; gap:10px; margin-top:14px; }
@@ -29,6 +30,7 @@
   <h1>qrpaste</h1>
   <p class="sub">Your secret is encrypted <b>in this browser</b> (X25519&nbsp;+&nbsp;AES-256-GCM) with a throwaway key. Only the machine that showed you the QR code can decrypt it.</p>
   <div class="fp" title="Compare with the terminal">🔑 <span id="fp">…</span></div>
+  <p class="mini" id="crypto">crypto: …</p>
   <textarea id="secret" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="Paste the secret here…"></textarea>
   <div class="row">
     <button class="sec" id="paste">Paste</button>
@@ -39,7 +41,17 @@
 <div id="done"><h1>✅ Sent</h1><p>The machine has it. You can close this page.</p></div>
 <script>
 "use strict";
-/* ---------- core (no DOM; testable headlessly) ---------- */
+/* ---------- core (no DOM; testable headlessly) ----------
+   Two interchangeable crypto providers produce the identical v1 wire format:
+   1. WebCrypto — used whenever crypto.subtle with X25519 is available
+      (secure contexts: https:// or localhost, modern browsers).
+   2. Pure-JS fallback — audited @noble/* packages, compiled into qrpaste and
+      served same-origin from /vendor/ (esm.sh / jsdelivr as backups). Used
+      where WebCrypto doesn't exist, e.g. iOS Safari on plain http:// LAN
+      addresses, where the API is restricted to secure contexts.            */
+
+const INFO_STR = "qrpaste-v1"; // wire protocol; must match INFO in src/main.rs
+const NOBLE_VERSIONS = { curves: "1.8.1", hashes: "1.5.0", ciphers: "0.5.3" };
 
 function b64uDecode(s) {
   const bin = atob(s.replace(/-/g, "+").replace(/_/g, "/"));
@@ -48,55 +60,175 @@ function b64uDecode(s) {
   return out;
 }
 
-async function sha256Hex(bytes) {
-  const d = new Uint8Array(await globalThis.crypto.subtle.digest("SHA-256", bytes));
-  return Array.from(d, b => b.toString(16).padStart(2, "0")).join("");
+function bytesToHex(bytes) {
+  return Array.from(bytes, b => b.toString(16).padStart(2, "0")).join("");
 }
 
-function assertSubtle() {
+function randBytes(n) {
   const c = globalThis.crypto;
-  if (!c || !c.subtle || !c.subtle.generateKey || !c.subtle.deriveBits)
-    throw new Error("WebCrypto unavailable — open this page in a modern browser over http:// (not file://).");
+  if (c && c.getRandomValues) return c.getRandomValues(new Uint8Array(n));
+  throw new Error("no secure random source available");
 }
 
-/* Build one v1 payload (see README "Wire protocol"):
-   0x01 || eph_pub[32] || iv[12] || AES-256-GCM(plaintext)                    */
-async function encryptPayload(plaintext, serverPub) {
-  assertSubtle();
-  if (!(serverPub instanceof Uint8Array) || serverPub.length !== 32)
-    throw new Error("bad server key length");
-  const enc = new TextEncoder();
-  const subtle = globalThis.crypto.subtle;
-
-  let serverKey, eph;
-  try {
-    serverKey = await subtle.importKey("raw", serverPub, "X25519", true, []);
-    eph = await subtle.generateKey({ name: "X25519" }, true, ["deriveKey", "deriveBits"]);
-  } catch (e) {
-    throw new Error("This browser's WebCrypto lacks X25519 — please use a browser from 2024 or later.");
-  }
-
-  const shared = new Uint8Array(await subtle.deriveBits(
-    { name: "X25519", publicKey: serverKey }, eph.privateKey, 256));
-
-  const hk = await subtle.importKey("raw", shared, "HKDF", false, ["deriveBits"]);
-  const aesRaw = new Uint8Array(await subtle.deriveBits(
-    { name: "HKDF", hash: "SHA-256", salt: new Uint8Array(0),
-      info: enc.encode("qrpaste-v1") }, hk, 256));
-  shared.fill(0); // scrub the raw secret
-
-  const aesKey = await subtle.importKey("raw", aesRaw, "AES-GCM", false, ["encrypt"]);
-  const iv = globalThis.crypto.getRandomValues(new Uint8Array(12));
-  const ct = new Uint8Array(await subtle.encrypt(
-    { name: "AES-GCM", iv }, aesKey, enc.encode(plaintext)));
-  const ephPub = new Uint8Array(await subtle.exportKey("raw", eph.publicKey));
-
+/* 0x01 || eph_pub[32] || iv[12] || AES-256-GCM(plaintext) — see README */
+function buildPayload(ephPub, iv, ct) {
   const out = new Uint8Array(1 + 32 + 12 + ct.length);
   out[0] = 1;
   out.set(ephPub, 1);
   out.set(iv, 33);
   out.set(ct, 45);
   return out;
+}
+
+/* --- provider 1: WebCrypto (fast path; secure contexts only) --- */
+function webcryptoProvider(subtle) {
+  return {
+    label: "WebCrypto",
+    async sha256Hex(bytes) {
+      return bytesToHex(new Uint8Array(await subtle.digest("SHA-256", bytes)));
+    },
+    async encryptPayload(plaintext, serverPub) {
+      if (!(serverPub instanceof Uint8Array) || serverPub.length !== 32)
+        throw new Error("bad server key length");
+      const enc = new TextEncoder();
+
+      let serverKey, eph;
+      try {
+        serverKey = await subtle.importKey("raw", serverPub, "X25519", true, []);
+        eph = await subtle.generateKey({ name: "X25519" }, true, ["deriveKey", "deriveBits"]);
+      } catch (e) {
+        throw new Error("This browser's WebCrypto lacks X25519 — please use a browser from 2024 or later.");
+      }
+
+      const shared = new Uint8Array(await subtle.deriveBits(
+        // Chrome expects `public`, the spec (Safari/Firefox/node) `publicKey`;
+        // unknown dictionary members are ignored, so set both.
+        { name: "X25519", public: serverKey, publicKey: serverKey },
+        eph.privateKey, 256));
+
+      const hk = await subtle.importKey("raw", shared, "HKDF", false, ["deriveBits"]);
+      const aesRaw = new Uint8Array(await subtle.deriveBits(
+        { name: "HKDF", hash: "SHA-256", salt: new Uint8Array(0),
+          info: enc.encode(INFO_STR) }, hk, 256));
+      shared.fill(0); // scrub the raw secret
+
+      const aesKey = await subtle.importKey("raw", aesRaw, "AES-GCM", false, ["encrypt"]);
+      const iv = randBytes(12);
+      const ct = new Uint8Array(await subtle.encrypt(
+        { name: "AES-GCM", iv }, aesKey, enc.encode(plaintext)));
+      const ephPub = new Uint8Array(await subtle.exportKey("raw", eph.publicKey));
+
+      return buildPayload(ephPub, iv, ct);
+    },
+  };
+}
+
+/* --- provider 2: pure JS (@noble/*; mods = { x25519, sha256, hkdf, randomBytes, gcm }) --- */
+function nobleProvider(mods, label) {
+  return {
+    label,
+    async sha256Hex(bytes) {
+      return bytesToHex(mods.sha256(bytes));
+    },
+    async encryptPayload(plaintext, serverPub) {
+      if (!(serverPub instanceof Uint8Array) || serverPub.length !== 32)
+        throw new Error("bad server key length");
+      const enc = new TextEncoder();
+
+      const ephPriv = mods.x25519.utils.randomPrivateKey();
+      const ephPub = mods.x25519.getPublicKey(ephPriv);
+      const shared = mods.x25519.getSharedSecret(ephPriv, serverPub);
+
+      const aesRaw = mods.hkdf(mods.sha256, shared,
+        new Uint8Array(0), enc.encode(INFO_STR), 32);
+      shared.fill(0); // scrub the raw secret
+
+      const iv = randBytes(12);
+      const ct = mods.gcm(aesRaw, iv).encrypt(enc.encode(plaintext)); // ct||tag, WebCrypto-compatible
+
+      return buildPayload(ephPub, iv, ct);
+    },
+  };
+}
+
+/* --- provider selection --- */
+let PROVIDER = null;
+let PROVIDER_PROMISE = null;
+
+function getProvider() {
+  if (PROVIDER) return Promise.resolve(PROVIDER);
+  if (!PROVIDER_PROMISE) PROVIDER_PROMISE = pickProvider();
+  return PROVIDER_PROMISE;
+}
+
+/* Secure-context gate: crypto.subtle only exists over https/localhost, and
+   even then X25519 needs a 2023+ browser. Probe rather than assume. */
+async function hasX25519(subtle) {
+  try {
+    await subtle.importKey("raw", randBytes(32), { name: "X25519" }, true, []);
+    return true;
+  } catch (e) {
+    return false;
+  }
+}
+
+async function pickProvider() {
+  const c = globalThis.crypto;
+  if (c && c.subtle && c.subtle.deriveBits && await hasX25519(c.subtle))
+    return webcryptoProvider(c.subtle);
+  return await loadNobleProvider();
+}
+
+/* Test hook: inject the modules explicitly (tests/noble_fallback.mjs). */
+async function useNobleProvider(mods, label) {
+  PROVIDER = nobleProvider(mods, label || "JS fallback (injected)");
+  PROVIDER_PROMISE = Promise.resolve(PROVIDER);
+  return PROVIDER;
+}
+
+/* Where the fallback modules come from, tried in order:
+   1. same-origin /vendor/ — compiled into qrpaste itself (no internet needed)
+   2. esm.sh, 3. jsdelivr — for stripped-down custom builds without vendor files */
+async function loadNobleProvider() {
+  const N = NOBLE_VERSIONS;
+  const specs = [
+    ["x25519",      "curves",  "ed25519"],
+    ["sha256",      "hashes",  "sha256"],
+    ["hkdf",        "hashes",  "hkdf"],
+    ["randomBytes", "hashes",  "utils"],
+    ["gcm",         "ciphers", "aes"],
+  ];
+  const sources = [
+    ["vendored", (pkg, sub) => `/vendor/noble-${pkg}-${sub}.mjs`],
+    ["esm.sh",   (pkg, sub) => `https://esm.sh/@noble/${pkg}@${N[pkg]}/${sub}`],
+    ["jsdelivr", (pkg, sub) => `https://cdn.jsdelivr.net/npm/@noble/${pkg}@${N[pkg]}/${sub}/+esm`],
+  ];
+
+  let lastErr = null;
+  for (const [label, url] of sources) {
+    try {
+      const mods = {};
+      for (const [role, pkg, sub] of specs)
+        mods[role] = (await import(url(pkg, sub)))[role];
+      return nobleProvider(mods, `JS fallback (${label})`);
+    } catch (e) {
+      lastErr = e;
+    }
+  }
+  throw new Error(
+    "No usable crypto on this browser: WebCrypto needs https:// or localhost " +
+    "(this page is plain http://), and the JS fallback failed to load — check " +
+    "the device's internet connection. Reason: " +
+    (lastErr && lastErr.message ? lastErr.message : "unknown"));
+}
+
+/* Stable public API used by DOM wiring and the headless tests. */
+async function sha256Hex(bytes) {
+  return (await getProvider()).sha256Hex(bytes);
+}
+
+async function encryptPayload(plaintext, serverPub) {
+  return (await getProvider()).encryptPayload(plaintext, serverPub);
 }
 
 /* ---------- DOM wiring ---------- */
@@ -111,15 +243,18 @@ if (typeof document !== "undefined" && document.getElementById) {
   let serverPub = null;
   (async () => {
     try {
-      assertSubtle();
       const m = location.hash.match(/k=([A-Za-z0-9_-]+)/);
       if (!m) throw new Error("Missing key in URL — scan the QR code again.");
       serverPub = b64uDecode(m[1]);
       if (serverPub.length !== 32) throw new Error("Malformed key in URL.");
-      const hex = await sha256Hex(serverPub);
+      $("crypto").textContent = "crypto: loading…";
+      const prov = await getProvider();
+      $("crypto").textContent = "crypto: " + prov.label;
+      const hex = await prov.sha256Hex(serverPub);
       $("fp").textContent = hex.slice(0, 16).replace(/(..)/g, "$1 ").trim();
     } catch (e) {
       setErr(e);
+      $("crypto").textContent = "crypto: unavailable";
       $("send").disabled = true;
     }
   })();
